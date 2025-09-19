@@ -7,7 +7,6 @@
  * Features:
  * - Traditional read/write operations with O_DIRECT
  * - Atomic range exchange for safe file updates
- * - Scatter-gather atomic writes for complex I/O patterns
  * - Modern XFS capability detection
  * - Multi-threaded testing with proper synchronization
  */
@@ -288,5 +287,69 @@ static int create_test_file(const char *filename, off_t size)
 	free(buffer);
 	close(fd);
 	printf("1GB test file created successfully\n");
+	return 0;
+}
+
+
+/**
+ * detect_xfs_capabilities - detect available XFS features on filesystem
+ * @filepath: path to test for XFS capabilities
+ * @caps: structure to store detected capabilities
+ *
+ * Return: 0 on success, -1 on failure
+ */
+static int detect_xfs_capabilities(const char *filepath,
+				   struct xfs_capabilities *caps)
+{
+	struct xfs_exchange_range exchange_req;
+	struct stat sb;
+	char test_data[4096];
+	int test_fd, fd, ret;
+
+	memset(caps, 0, sizeof(struct xfs_capabilities));
+	memset(test_data, 0, sizeof(test_data));
+
+	/* Get basic filesystem info */
+	if (stat(filepath, &sb) < 0)
+		return -1;
+
+	caps->filesystem_block_size = sb.st_blksize;
+
+	/* Test XFS_IOC_EXCHANGE_RANGE support */
+	fd = open("./xfs_test_exchange_main", O_CREAT | O_RDWR | O_TRUNC, 0644);
+	if (fd < 0)
+		return -1;
+
+	/* Test XFS_IOC_EXCHANGE_RANGE support */
+	write(fd, test_data, 4096);
+	test_fd = open("./xfs_test_exchange_tmp", O_CREAT | O_RDWR | O_TRUNC,
+		       0644);
+	if (test_fd >= 0) {
+		write(test_fd, test_data, 4096);
+
+		memset(&exchange_req, 0, sizeof(exchange_req));
+		exchange_req.file1_fd = test_fd;
+		exchange_req.file1_offset = 0;
+		exchange_req.file2_offset = 0;
+		exchange_req.length = 4096;
+		exchange_req.flags = XFS_EXCHANGE_RANGE_DRY_RUN;
+
+		ret = ioctl(fd, XFS_IOC_EXCHANGE_RANGE, &exchange_req);
+		if (ret == 0) {
+			caps->exchange_range_supported = true;
+			printf("XFS_IOC_EXCHANGE_RANGE: Supported\n");
+		} else {
+			printf("XFS_IOC_EXCHANGE_RANGE: Not supported (%s)\n",
+			       strerror(errno));
+		}
+
+		close(test_fd);
+		unlink("./xfs_test_exchange_tmp");
+	}
+
+	close(fd);
+	unlink("./xfs_test_exchange_main");
+	snprintf(caps->filesystem_type, sizeof(caps->filesystem_type), "XFS");
+
 	return 0;
 }
