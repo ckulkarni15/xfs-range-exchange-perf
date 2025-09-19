@@ -677,9 +677,9 @@ static void *worker_thread(void *arg)
 
 	/* Merge thread statistics into global counters */
 	pthread_mutex_lock(data->stats_mutex);
-	data->total_bytes_processed += stats.local_bytes;
-	data->total_operations += stats.local_ops;
-	data->total_exchanges += stats.local_exchanges;
+	*(data->total_bytes_processed) += stats.local_bytes;
+	*(data->total_operations) += stats.local_ops;
+	*(data->total_exchanges) += stats.local_exchanges;
 	pthread_mutex_unlock(data->stats_mutex);
 
 	/* Display final thread completion summary */
@@ -692,4 +692,616 @@ static void *worker_thread(void *arg)
 
 	free(buffer);
 	return NULL;
+}
+
+/**
+ * print_usage - display program usage information
+ * @program_name: name of the program executable
+ */
+static void print_usage(const char *program_name)
+{
+	printf("Usage: %s [operation] [access_pattern] [block_size]\n",
+	       program_name);
+	printf("\nOperations:\n");
+	printf("  read            - Perform read operations (default)\n");
+	printf("  write           - Perform write operations\n");
+	printf("  exchange        - Write operations with XFS range "
+	       "exchange\n");
+	printf("\nAccess Patterns:\n");
+	printf("  random          - Random access with random block sizes "
+	       "(default)\n");
+	printf("  seq             - Sequential access with fixed block "
+	       "size\n");
+	printf("\nBlock Size (for sequential access):\n");
+	printf("  Examples: 4K, 64K, 1M, 2M (with K/M/G suffix)\n");
+	printf("  Range: %dK to %dK\n", MIN_BLOCK_SIZE / 1024,
+	       MAX_BLOCK_SIZE / 1024);
+	printf("\nExamples:\n");
+	printf("  %s read random           # Random read (default)\n",
+	       program_name);
+	printf("  %s write seq 64K         # Sequential write, 64KB "
+	       "blocks\n", program_name);
+	printf("  %s exchange seq 1M       # Sequential exchange, 1MB "
+	       "blocks\n", program_name);
+	printf("\nNotes:\n");
+	printf("- Block sizes are automatically aligned to 4KB for "
+	       "O_DIRECT\n");
+	printf("- Sequential mode starts from beginning of each thread's "
+	       "region\n");
+	printf("- Exchange features require Linux 6.9+ kernel\n");
+}
+
+/**
+ * parse_command_line_args - parse and validate command line arguments
+ * @argc: argument count
+ * @argv: argument vector
+ * @operation: output pointer for parsed operation type
+ * @access_pattern: output pointer for parsed access pattern
+ * @block_size: output pointer for parsed block size
+ *
+ * Return: 0 on success, 1 on error, -1 on help request
+ */
+static int parse_command_line_args(int argc, char *argv[],
+				   io_operation_t *operation,
+				   access_pattern_t *access_pattern,
+				   size_t *block_size)
+{
+	/* Set defaults */
+	*operation = IO_READ;
+	*access_pattern = ACCESS_RANDOM;
+	*block_size = 64 * 1024;
+
+	/* Parse operation type */
+	if (argc > 1) {
+		if (strcmp(argv[1], "read") == 0) {
+			*operation = IO_READ;
+		} else if (strcmp(argv[1], "write") == 0) {
+			*operation = IO_WRITE;
+		} else if (strcmp(argv[1], "exchange") == 0) {
+			*operation = IO_WRITE_EXCHANGE;
+		} else if (strcmp(argv[1], "--help") == 0 ||
+			   strcmp(argv[1], "-h") == 0) {
+			print_usage(argv[0]);
+			return -1;
+		} else {
+			fprintf(stderr, "Error: Invalid operation '%s'\n\n",
+				argv[1]);
+			print_usage(argv[0]);
+			return 1;
+		}
+	}
+
+	/* Parse access pattern */
+	if (argc > 2) {
+		if (strcmp(argv[2], "random") == 0) {
+			*access_pattern = ACCESS_RANDOM;
+		} else if (strcmp(argv[2], "seq") == 0) {
+			*access_pattern = ACCESS_SEQUENTIAL;
+		} else {
+			fprintf(stderr, "Error: Invalid access pattern "
+				"'%s'\n\n", argv[2]);
+			print_usage(argv[0]);
+			return 1;
+		}
+	}
+
+	/* Parse block size for sequential access */
+	if (argc > 3 && *access_pattern == ACCESS_SEQUENTIAL) {
+		*block_size = parse_block_size(argv[3]);
+		if (*block_size == 0)
+			return 1;
+	}
+
+	return 0;
+}
+
+/**
+ * setup_operation_parameters - configure operation names and file flags
+ * @operation: I/O operation type
+ * @access_pattern: access pattern type
+ * @op_name: output pointer for operation name string
+ * @access_name: output pointer for access pattern name string
+ * @open_flags: output pointer for file open flags
+ */
+static void setup_operation_parameters(io_operation_t operation,
+				       access_pattern_t access_pattern,
+				       const char **op_name,
+				       const char **access_name,
+				       int *open_flags)
+{
+	switch (operation) {
+	case IO_READ:
+		*op_name = "READ";
+		*open_flags = O_RDONLY | O_DIRECT;
+		break;
+	case IO_WRITE:
+		*op_name = "WRITE";
+		*open_flags = O_RDWR | O_DIRECT;
+		break;
+	case IO_WRITE_EXCHANGE:
+		*op_name = "WRITE+EXCHANGE";
+		*open_flags = O_RDWR | O_DIRECT;
+		break;
+	}
+
+	switch (access_pattern) {
+	case ACCESS_RANDOM:
+		*access_name = "RANDOM";
+		break;
+	case ACCESS_SEQUENTIAL:
+		*access_name = "SEQUENTIAL";
+		break;
+	}
+}
+
+/**
+ * print_program_header - display program information and configuration
+ * @op_name: operation name string
+ * @access_name: access pattern name string
+ * @access_pattern: access pattern enum for conditional display
+ * @block_size: block size for sequential operations
+ */
+static void print_program_header(const char *op_name, const char *access_name,
+				 access_pattern_t access_pattern,
+				 size_t block_size)
+{
+	printf("Enhanced XFS I/O Test Program with Atomic Exchange "
+	       "Features\n");
+	printf("Operation: %s %s\n", access_name, op_name);
+	printf("Threads: %d, Operations per thread: %d\n",
+	       NUM_THREADS, NUM_OPERATIONS);
+
+	if (access_pattern == ACCESS_RANDOM) {
+		printf("Block size range: %d KB to %d KB\n",
+		       MIN_BLOCK_SIZE / 1024, MAX_BLOCK_SIZE / 1024);
+	} else {
+		printf("Block size: %zu KB\n", block_size / 1024);
+	}
+	printf("File size: 1GB, divided into %d regions\n", NUM_THREADS);
+}
+
+/**
+ * validate_xfs_requirements - check XFS capabilities for advanced operations
+ * @operation: I/O operation type
+ * @op_name: operation name for error messages
+ * @xfs_caps: XFS capabilities structure
+ *
+ * Return: 0 if requirements are met, 1 on missing requirements
+ */
+static int validate_xfs_requirements(io_operation_t operation,
+				     const char *op_name,
+				     struct xfs_capabilities *xfs_caps)
+{
+	if (operation == IO_WRITE_EXCHANGE) {
+		if (!xfs_caps->exchange_range_supported) {
+			fprintf(stderr, "Error: %s mode requires "
+				"XFS_IOC_EXCHANGE_RANGE support\n", op_name);
+			fprintf(stderr, "This feature requires:\n");
+			fprintf(stderr, "- XFS filesystem\n");
+			fprintf(stderr, "- Linux kernel 6.9 or later\n");
+			fprintf(stderr, "- Proper filesystem mount "
+				"options\n");
+			return 1;
+		}
+		printf("Exchange interval: every %d operations\n",
+		       EXCHANGE_INTERVAL);
+		printf("Temporary file: %s\n", TMP_FILE);
+	}
+
+	return 0;
+}
+
+/**
+ * setup_test_file - create or validate the main test file
+ *
+ * Return: 0 on success, exits program on failure
+ */
+static int setup_test_file(void)
+{
+	struct stat file_stat;
+
+	if (access(TEST_FILE, F_OK) != 0) {
+		if (create_test_file(TEST_FILE, FILE_SIZE) < 0)
+			exit(1);
+	} else {
+		/* Check if existing file has correct size */
+		if (stat(TEST_FILE, &file_stat) == 0 &&
+		    file_stat.st_size != FILE_SIZE) {
+			printf("Existing file has wrong size, "
+			       "recreating...\n");
+			if (create_test_file(TEST_FILE, FILE_SIZE) < 0)
+				exit(1);
+		}
+	}
+	return 0;
+}
+
+/**
+ * open_main_file - open the main test file with appropriate flags
+ * @open_flags: file open flags based on operation type
+ * @op_name: operation name for success message
+ *
+ * Return: file descriptor on success, exits program on failure
+ */
+static int open_main_file(int open_flags, const char *op_name)
+{
+	int fd;
+
+	fd = open(TEST_FILE, open_flags);
+	if (fd < 0) {
+		fprintf(stderr, "FATAL: Failed to open test file with "
+			"O_DIRECT: %s\n", strerror(errno));
+		fprintf(stderr, "O_DIRECT is required for this program. "
+			"Ensure:\n");
+		fprintf(stderr, "1. File system supports O_DIRECT\n");
+		fprintf(stderr, "2. File is on a regular file system "
+			"(not tmpfs/ramfs)\n");
+		fprintf(stderr, "3. Running with appropriate "
+			"permissions\n");
+		exit(1);
+	}
+	printf("File opened successfully with O_DIRECT for %s operations\n",
+	       op_name);
+	return fd;
+}
+
+/**
+ * create_auxiliary_files - create temporary files as needed
+ * @operation: I/O operation type
+ * @tmp_fd: output pointer for temporary file descriptor
+ *
+ * Return: 0 on success, exits program on failure
+ */
+static int create_auxiliary_files(io_operation_t operation, int *tmp_fd)
+{
+	*tmp_fd = -1;
+
+	/* Create temporary file for exchange operations */
+	if (operation == IO_WRITE_EXCHANGE) {
+		*tmp_fd = open(TMP_FILE, O_CREAT | O_RDWR | O_TRUNC | O_DIRECT,
+			       0644);
+		if (*tmp_fd < 0) {
+			fprintf(stderr, "FATAL: Failed to create temporary "
+				"file with O_DIRECT: %s\n", strerror(errno));
+			exit(1);
+		}
+
+		if (ftruncate(*tmp_fd, FILE_SIZE) < 0) {
+			fprintf(stderr, "FATAL: Failed to resize temporary "
+				"file: %s\n", strerror(errno));
+			close(*tmp_fd);
+			exit(1);
+		}
+		printf("Temporary file created: %s\n", TMP_FILE);
+	}
+
+	return 0;
+}
+
+/**
+ * validate_file_and_regions - validate file size and thread region setup
+ * @fd: main file descriptor
+ * @access_pattern: access pattern for validation
+ * @block_size: block size for sequential access validation
+ * @region_size: output pointer for calculated region size
+ *
+ * Return: 0 on success, 1 on validation failure
+ */
+static int validate_file_and_regions(int fd, access_pattern_t access_pattern,
+				     size_t block_size, off_t *region_size)
+{
+	struct stat file_stat;
+
+	if (fstat(fd, &file_stat) < 0) {
+		perror("Failed to get file stats");
+		return 1;
+	}
+
+	printf("Actual file size: %ld bytes (%.2f GB)\n",
+	       file_stat.st_size,
+	       (double)file_stat.st_size / (1024 * 1024 * 1024));
+
+	/* Calculate region size for each thread */
+	*region_size = file_stat.st_size / NUM_THREADS;
+	*region_size = (*region_size / ALIGNMENT) * ALIGNMENT;
+
+	/* Validate block size for sequential access */
+	if (access_pattern == ACCESS_SEQUENTIAL &&
+	    (off_t)block_size > *region_size) {
+		fprintf(stderr, "Error: Block size %zu larger than thread "
+			"region %ld\n", block_size, *region_size);
+		fprintf(stderr, "Maximum block size for %d threads: %ld "
+			"bytes\n", NUM_THREADS, *region_size);
+		return 1;
+	}
+
+	return 0;
+}
+
+/**
+ * initialize_thread_data - set up thread data structures
+ * @thread_data: array of thread data structures
+ * @fd: main file descriptor
+ * @tmp_fd: temporary file descriptor (-1 if not used)
+ * @operation: I/O operation type
+ * @access_pattern: access pattern type
+ * @block_size: block size for operations
+ * @region_size: size of each thread's file region
+ * @file_size: total file size for last thread adjustment
+ * @stats_mutex: mutex for statistics synchronization
+ * @exchange_mutex: mutex for exchange operation synchronization
+ * @global_stats: array of global statistics variables
+ */
+static void initialize_thread_data(struct thread_data *thread_data, int fd,
+				   int tmp_fd, io_operation_t operation,
+				   access_pattern_t access_pattern,
+				   size_t block_size, off_t region_size,
+				   off_t file_size,
+				   pthread_mutex_t *stats_mutex,
+				   pthread_mutex_t *exchange_mutex,
+				   long *global_stats)
+{
+	int i;
+
+	for (i = 0; i < NUM_THREADS; i++) {
+		thread_data[i].thread_id = i;
+		thread_data[i].fd = fd;
+		thread_data[i].tmp_fd = tmp_fd;
+		thread_data[i].region_start = i * region_size;
+		thread_data[i].region_size = region_size;
+		thread_data[i].operation = operation;
+		thread_data[i].access_pattern = access_pattern;
+		thread_data[i].block_size = block_size;
+		thread_data[i].stats_mutex = stats_mutex;
+		thread_data[i].exchange_mutex = exchange_mutex;
+		thread_data[i].total_bytes_processed = &global_stats[0];
+		thread_data[i].total_operations = &global_stats[1];
+		thread_data[i].total_exchanges = &global_stats[2];
+
+		/* Adjust last thread's region to cover any remainder */
+		if (i == NUM_THREADS - 1)
+			thread_data[i].region_size = file_size -
+						     thread_data[i].region_start;
+	}
+}
+
+/**
+ * print_thread_regions - display thread region assignments
+ * @thread_data: array of thread data structures
+ */
+static void print_thread_regions(struct thread_data *thread_data)
+{
+	int i;
+
+	printf("\nRegion allocation:\n");
+	for (i = 0; i < NUM_THREADS; i++) {
+		printf("Thread %d: Bytes %ld - %ld (%.2f MB)\n", i,
+		       thread_data[i].region_start,
+		       thread_data[i].region_start +
+		       thread_data[i].region_size - 1,
+		       (double)thread_data[i].region_size / (1024 * 1024));
+	}
+}
+
+/**
+ * execute_thread_workload - create and run worker threads
+ * @thread_data: array of initialized thread data structures
+ * @start_time: output pointer for start timestamp
+ * @end_time: output pointer for end timestamp
+ *
+ * Return: 0 on success, exits program on thread creation failure
+ */
+static int execute_thread_workload(struct thread_data *thread_data,
+				   struct timespec *start_time,
+				   struct timespec *end_time)
+{
+	pthread_t threads[NUM_THREADS];
+	int i;
+
+	/* Start high-precision timing */
+	clock_gettime(CLOCK_MONOTONIC, start_time);
+
+	/* Create threads */
+	printf("\nStarting %d threads...\n", NUM_THREADS);
+	for (i = 0; i < NUM_THREADS; i++) {
+		if (pthread_create(&threads[i], NULL, worker_thread,
+				   &thread_data[i]) != 0) {
+			fprintf(stderr, "Failed to create thread %d\n", i);
+			exit(1);
+		}
+	}
+
+	/* Wait for all threads to complete */
+	for (i = 0; i < NUM_THREADS; i++)
+		pthread_join(threads[i], NULL);
+
+	/* End timing */
+	clock_gettime(CLOCK_MONOTONIC, end_time);
+
+	return 0;
+}
+
+/**
+ * print_final_statistics - display comprehensive program results
+ * @operation: I/O operation type for result formatting
+ * @op_name: operation name string
+ * @access_name: access pattern name string
+ * @access_pattern: access pattern enum for conditional display
+ * @block_size: block size for sequential operations
+ * @total_ops: total operations completed across all threads
+ * @total_bytes: total bytes processed across all threads
+ * @total_exchanges: total exchange operations completed
+ * @elapsed_time: total execution time in seconds
+ */
+static void print_final_statistics(io_operation_t operation,
+				   const char *op_name,
+				   const char *access_name,
+				   access_pattern_t access_pattern,
+				   size_t block_size, long total_ops,
+				   long total_bytes, long total_exchanges,
+				   double elapsed_time)
+{
+	printf("\n=== RESULTS ===\n");
+	printf("Operation: %s %s\n", access_name, op_name);
+
+	if (access_pattern == ACCESS_SEQUENTIAL) {
+		printf("Block Size: %zu bytes (%.1f KB)\n",
+		       block_size, (double)block_size / 1024);
+	}
+
+	printf("Total operations: %ld\n", total_ops);
+	printf("Total bytes %s: %ld (%.2f MB)\n",
+	       (operation == IO_READ) ? "read" : "written", total_bytes,
+	       (double)total_bytes / (1024 * 1024));
+
+	if (operation == IO_WRITE_EXCHANGE) {
+		printf("Total exchanges: %ld\n", total_exchanges);
+		printf("Exchange ratio: %.2f%% of operations\n",
+		       total_ops > 0 ?
+		       (double)total_exchanges * 100 / total_ops : 0);
+	}
+
+	printf("Execution time: %.3f seconds\n", elapsed_time);
+
+	if (elapsed_time > 0) {
+		printf("Average throughput: %.2f MB/s\n",
+		       ((double)total_bytes / (1024 * 1024)) / elapsed_time);
+		printf("Average IOPS: %.2f operations/second\n",
+		       (double)total_ops / elapsed_time);
+		printf("Average latency: %.3f ms/operation\n",
+		       (elapsed_time * 1000.0) / total_ops);
+
+		if ((operation == IO_WRITE_EXCHANGE) &&
+		    total_exchanges > 0) {
+			printf("Average exchange rate: %.2f "
+			       "exchanges/second\n",
+			       (double)total_exchanges / elapsed_time);
+		}
+	}
+}
+
+/**
+ * cleanup_resources - clean up files and synchronization objects
+ * @fd: main file descriptor
+ * @tmp_fd: temporary file descriptor (-1 if not used)
+ * @stats_mutex: statistics mutex to destroy
+ * @exchange_mutex: exchange mutex to destroy
+ */
+static void cleanup_resources(int fd, int tmp_fd,
+			      pthread_mutex_t *stats_mutex,
+			      pthread_mutex_t *exchange_mutex)
+{
+	close(fd);
+
+	if (tmp_fd >= 0) {
+		close(tmp_fd);
+		printf("Removing temporary file: %s\n", TMP_FILE);
+		unlink(TMP_FILE);
+	}
+
+	pthread_mutex_destroy(stats_mutex);
+	pthread_mutex_destroy(exchange_mutex);
+}
+
+/**
+ * main - enhanced XFS I/O test program main entry point
+ * @argc: argument count
+ * @argv: argument vector
+ *
+ * Return: 0 on successful completion, 1 on error
+ */
+int main(int argc, char *argv[])
+{
+	pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_t exchange_mutex = PTHREAD_MUTEX_INITIALIZER;
+	struct thread_data thread_data[NUM_THREADS];
+	long global_stats[3] = {0, 0, 0};  /* bytes, ops, exchanges */
+	struct timespec start_time, end_time;
+	struct xfs_capabilities xfs_caps;
+	io_operation_t operation;
+	access_pattern_t access_pattern;
+	size_t block_size;
+	double elapsed_time;
+	const char *op_name, *access_name;
+	off_t region_size;
+	int open_flags;
+	int tmp_fd;
+	int fd;
+	int ret;
+
+	/* Step 1: Command line argument parsing */
+	ret = parse_command_line_args(argc, argv, &operation, &access_pattern,
+				      &block_size);
+	if (ret != 0)
+		return (ret == -1) ? 0 : ret;
+
+	/* Step 2: Operation parameter setup */
+	setup_operation_parameters(operation, access_pattern, &op_name,
+				   &access_name, &open_flags);
+
+	/* Step 3: Program header and configuration display */
+	print_program_header(op_name, access_name, access_pattern, block_size);
+
+	/* Step 4: XFS capability detection and validation */
+	printf("\n=== XFS CAPABILITY DETECTION ===\n");
+	if (detect_xfs_capabilities(".", &xfs_caps) == 0) {
+		printf("Filesystem block size: %u bytes\n",
+		       xfs_caps.filesystem_block_size);
+		printf("Filesystem type: %s\n", xfs_caps.filesystem_type);
+	} else {
+		printf("Warning: Could not detect XFS capabilities\n");
+	}
+
+	if (validate_xfs_requirements(operation, op_name, &xfs_caps) != 0)
+		return 1;
+
+	print_system_info();
+
+	/* Step 5: Random number generator initialization */
+	srand(time(NULL));
+
+	/* Step 6: Test file setup and validation */
+	setup_test_file();
+
+	/* Step 7: Main file opening */
+	fd = open_main_file(open_flags, op_name);
+
+	/* Step 8: Auxiliary file creation */
+	create_auxiliary_files(operation, &tmp_fd);
+
+	/* Step 9: File size validation and region calculation */
+	if (validate_file_and_regions(fd, access_pattern, block_size,
+				      &region_size) != 0) {
+		cleanup_resources(fd, tmp_fd, &stats_mutex, &exchange_mutex);
+		return 1;
+	}
+
+	/* Step 10: Thread data structure initialization */
+	initialize_thread_data(thread_data, fd, tmp_fd, operation,
+			       access_pattern, block_size, region_size,
+			       FILE_SIZE, &stats_mutex, &exchange_mutex,
+			       global_stats);
+
+	/* Step 11: Display thread region assignments */
+	print_thread_regions(thread_data);
+
+	/* Step 12: Thread execution and timing */
+	execute_thread_workload(thread_data, &start_time, &end_time);
+
+	/* Step 13: Results calculation and display */
+	elapsed_time = (end_time.tv_sec - start_time.tv_sec) +
+		       (end_time.tv_nsec - start_time.tv_nsec) / 1000000000.0;
+
+	print_final_statistics(operation, op_name, access_name, access_pattern,
+			       block_size, global_stats[1], global_stats[0],
+			       global_stats[2], elapsed_time);
+
+	/* Step 14: Resource cleanup */
+	cleanup_resources(fd, tmp_fd, &stats_mutex, &exchange_mutex);
+
+	printf("\nProgram completed successfully\n");
+	printf("Note: Remove test file '%s' manually if no longer needed\n",
+	       TEST_FILE);
+
+	return 0;
 }
