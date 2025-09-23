@@ -465,6 +465,66 @@ static void prepare_write_buffer(char *buffer, size_t block_size,
 }
 
 /**
+ * thread_mutex_lock - wrapper for pthread_mutex_lock
+ * @mutex: mutex to lock
+ *
+ * Return: 0 on success, error code on failure
+ */
+static int thread_mutex_lock(pthread_mutex_t *mutex)
+{
+	return pthread_mutex_lock(mutex);
+}
+
+/**
+ * thread_mutex_unlock - wrapper for pthread_mutex_unlock
+ * @mutex: mutex to unlock
+ *
+ * Return: 0 on success, error code on failure
+ */
+static int thread_mutex_unlock(pthread_mutex_t *mutex)
+{
+	return pthread_mutex_unlock(mutex);
+}
+
+/**
+ * thread_mutex_destroy - wrapper for pthread_mutex_destroy
+ * @mutex: mutex to destroy
+ *
+ * Return: 0 on success, error code on failure
+ */
+static int thread_mutex_destroy(pthread_mutex_t *mutex)
+{
+	return pthread_mutex_destroy(mutex);
+}
+
+/**
+ * thread_create - wrapper for pthread_create
+ * @thread: pointer to thread identifier
+ * @attr: thread attributes (NULL for defaults)
+ * @start_routine: function to execute in new thread
+ * @arg: argument to pass to start_routine
+ *
+ * Return: 0 on success, error code on failure
+ */
+static int thread_create(pthread_t *thread, const pthread_attr_t *attr,
+			 void *(*start_routine)(void *), void *arg)
+{
+	return pthread_create(thread, attr, start_routine, arg);
+}
+
+/**
+ * thread_join - wrapper for pthread_join
+ * @thread: thread identifier to join
+ * @retval: pointer to store thread return value (NULL if not needed)
+ *
+ * Return: 0 on success, error code on failure
+ */
+static int thread_join(pthread_t thread, void **retval)
+{
+	return pthread_join(thread, retval);
+}
+
+/**
  * handle_exchange_operation - process XFS range exchange if needed
  * @data: thread data with file descriptors and synchronization
  * @stats: thread statistics for tracking exchanges
@@ -486,7 +546,7 @@ static void handle_exchange_operation(struct thread_data *data,
 	    (operation_num % EXCHANGE_INTERVAL != 0))
 		return;
 
-	pthread_mutex_lock(data->exchange_mutex);
+	thread_mutex_lock(data->exchange_mutex);
 
 	memset(&exchange_req, 0, sizeof(exchange_req));
 	exchange_req.file1_fd = data->tmp_fd;
@@ -508,7 +568,7 @@ static void handle_exchange_operation(struct thread_data *data,
 	printf("Thread %d: Exchanged %zu bytes at offset %ld\n",
 			data->thread_id, block_size, absolute_offset);
 out:
-	pthread_mutex_unlock(data->exchange_mutex);
+	thread_mutex_unlock(data->exchange_mutex);
 }
 
 /**
@@ -676,11 +736,11 @@ static void *worker_thread(void *arg)
 	}
 
 	/* Merge thread statistics into global counters */
-	pthread_mutex_lock(data->stats_mutex);
+	thread_mutex_lock(data->stats_mutex);
 	*(data->total_bytes_processed) += stats.local_bytes;
 	*(data->total_operations) += stats.local_ops;
 	*(data->total_exchanges) += stats.local_exchanges;
-	pthread_mutex_unlock(data->stats_mutex);
+	thread_mutex_unlock(data->stats_mutex);
 
 	/* Display final thread completion summary */
 	printf("Thread %d completed: %ld operations, %ld bytes %s, "
@@ -1104,7 +1164,7 @@ static int execute_thread_workload(struct thread_data *thread_data,
 	/* Create threads */
 	printf("\nStarting %d threads...\n", NUM_THREADS);
 	for (i = 0; i < NUM_THREADS; i++) {
-		if (pthread_create(&threads[i], NULL, worker_thread,
+		if (thread_create(&threads[i], NULL, worker_thread,
 				   &thread_data[i]) != 0) {
 			fprintf(stderr, "Failed to create thread %d\n", i);
 			exit(1);
@@ -1113,7 +1173,7 @@ static int execute_thread_workload(struct thread_data *thread_data,
 
 	/* Wait for all threads to complete */
 	for (i = 0; i < NUM_THREADS; i++)
-		pthread_join(threads[i], NULL);
+		thread_join(threads[i], NULL);
 
 	/* End timing */
 	clock_gettime(CLOCK_MONOTONIC, end_time);
@@ -1199,8 +1259,8 @@ static void cleanup_resources(int fd, int tmp_fd,
 		unlink(TMP_FILE);
 	}
 
-	pthread_mutex_destroy(stats_mutex);
-	pthread_mutex_destroy(exchange_mutex);
+	thread_mutex_destroy(stats_mutex);
+	thread_mutex_destroy(exchange_mutex);
 }
 
 /**
